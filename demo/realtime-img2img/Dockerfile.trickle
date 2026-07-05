@@ -1,0 +1,18 @@
+# Trickle A/B image: the known-good WS server image + the Livepeer SDK + the
+# trickle router, layered on top. Same inference (same pipeline.predict), so a
+# WS-vs-trickle comparison differs only in the wire.
+#
+#   docker build -t streamdiffusion-trickle-app:latest -f Dockerfile.trickle .
+FROM streamdiffusion-ws-app:latest
+
+# SDK (trickle channels + media I/O) + av. --ignore-requires-python: the SDK
+# declares >=3.12 but is 3.11-compatible; the only real need is a newer protobuf
+# (its gRPC stubs are gencode 6.31) — which StreamDiffusion/transformers tolerate.
+RUN pip install --no-cache-dir --ignore-requires-python \
+        av "livepeer-gateway @ git+https://github.com/livepeer/livepeer-python-gateway@ja/live-runner" \
+    && pip install --no-cache-dir -U "protobuf>=6.31,<7"
+
+COPY trickle_transport.py main_trickle.py /src/demo/realtime-img2img/
+
+WORKDIR /src/demo/realtime-img2img
+CMD ["python", "main_trickle.py", "--host=0.0.0.0", "--port=7860", "--acceleration=tensorrt", "--api-only"]
