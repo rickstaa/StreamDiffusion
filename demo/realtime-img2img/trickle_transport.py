@@ -82,42 +82,66 @@ class TrickleSession:
         self.latest: "torch.Tensor | None" = None
         self.pump_task: "asyncio.Task | None" = None
         self.output: "MediaOutput | None" = None
+        self._logged_in = False
 
     async def on_frame(self, decoded) -> None:
         # Fast path only: keep the latest decoded frame (drop-to-latest, like the
         # WS client's latest-frame behavior). Predict runs in the pump, not here.
-        if getattr(decoded, "kind", None) == "video":
-            self.latest = _frame_to_tensor(decoded.frame)
+        try:
+            if getattr(decoded, "kind", None) == "video":
+                self.latest = _frame_to_tensor(decoded.frame)
+                if not self._logged_in:
+                    self._logged_in = True
+                    logger.info("trickle: first input frame decoded, shape=%s", tuple(self.latest.shape))
+        except Exception:
+            logger.exception("trickle: on_frame decode failed")
 
     async def pump(self) -> None:
         # Mirror the WS pump: take the latest input, run the SAME predict, emit.
         # predict() is run inline (blocking), matching inference.py's generate_frames
         # (also inline) so the two transports differ only in the wire, not scheduling.
+        from fractions import Fraction
         idx = 0
-        time_base = None
+        time_base = Fraction(1, 30)
         while True:
-            tensor = self.latest
-            if tensor is None:
-                await asyncio.sleep(0.003)
-                continue
-            if self.app.pipeline is None:
-                self.app.pipeline = self.app._create_pipeline()
-            image = self.app.pipeline.predict(_build_params(self.app, tensor))
-            if image is None:
-                continue
-            # FPS counter — same bookkeeping the WS stream route keeps.
-            now = time.time()
-            if hasattr(self.app, "last_frame_time"):
-                self.app.fps_counter.append(now - self.app.last_frame_time)
-                if len(self.app.fps_counter) > 30:
-                    self.app.fps_counter.pop(0)
-            self.app.last_frame_time = now
-            from fractions import Fraction
-            time_base = time_base or Fraction(1, 30)
-            await self.publisher.write_frame(_tensor_to_frame(image, idx, time_base))
-            idx += 1
+            try:
+                tensor = self.latest
+                if tensor is None:
+                    await asyncio.sleep(0.003)
+                    continue
+                if self.app.pipeline is None:
+                    self.app.pipeline = self.app._create_pipeline()
+                # Offload predict to a worker thread so the event loop stays free to
+                # answer the orchestrator's health check (GET /api/queue). A static
+                # runner that fails a health check has ALL its sessions released,
+                # which deletes the trickle channels — so a blocked loop kills the
+                # stream. (The WS path yields by awaiting client frames; the push-
+                # based trickle pump doesn't, so it must offload.)
+                image = await asyncio.to_thread(self.app.pipeline.predict, _build_params(self.app, tensor))
+                if image is None:
+                    logger.warning("trickle: predict returned None")
+                    continue
+                if idx == 0:
+                    logger.info("trickle: first predict OK, out type=%s", type(image).__name__)
+                now = time.time()
+                if hasattr(self.app, "last_frame_time"):
+                    self.app.fps_counter.append(now - self.app.last_frame_time)
+                    if len(self.app.fps_counter) > 30:
+                        self.app.fps_counter.pop(0)
+                self.app.last_frame_time = now
+                await self.publisher.write_frame(_tensor_to_frame(image, idx, time_base))
+                idx += 1
+                if idx == 1 or idx % 30 == 0:
+                    logger.info("trickle: published %d output frames", idx)
+            except asyncio.CancelledError:
+                logger.info("trickle: pump cancelled after %d frames", idx)
+                raise
+            except Exception:
+                logger.exception("trickle: pump iteration failed (idx=%d)", idx)
+                await asyncio.sleep(0.05)
 
     async def close(self) -> None:
+        logger.info("trickle: session.close() called")
         if self.pump_task:
             self.pump_task.cancel()
             with __import__("contextlib").suppress(Exception):
