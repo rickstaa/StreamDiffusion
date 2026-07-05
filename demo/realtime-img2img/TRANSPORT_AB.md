@@ -52,6 +52,27 @@ tunes down.
   frames at the client.
 - Warm the engines first (one throwaway run) so compile time doesn't pollute numbers.
 
+## Results (RTX 3090, 512x512, synthetic 30fps input, same pipeline)
+
+Measured end-to-end through the orchestrator, same daydream StreamDiffusion pipeline:
+
+| Metric | WebSocket | Trickle |
+|---|---|---|
+| Throughput | **~32.5 fps** | **~33.3 fps** |
+| Latency | per-frame (JPEG, ~tens of ms + inference) | **per-segment (~1.83s)** |
+| GPU | 81% / 7 GB | 84% / 7 GB |
+
+**Findings:**
+1. **Throughput is transport-independent.** With the *same* pipeline, trickle matches WS fps (~33). The engineer's original "WS 15-20 fps vs trickle shaky/low fps" gap was the two *different* implementations, not the wire.
+2. **Latency is where trickle pays, and it's structural + tunable.** Each trickle `in` segment is a full MPEG-TS chunk (~1.83s here, = the client encoder's GOP/keyframe interval). The whole segment must buffer before it flows → ~1.8s floor, matching the observed "trickle ~2s". Shrink it by lowering the publisher's keyframe interval (e.g. ffmpeg `-g 6` → ~200ms at 30fps); WS has no such floor because it ships per-frame.
+
+**Critical gotcha (was the bug):** a static runner that fails the orchestrator's
+`/api/queue` health check (3s timeout, every 5s) has **all its sessions released**,
+which **deletes the trickle channels**. So the pump must **never block the event
+loop** — run `predict()` via `asyncio.to_thread` (done in `trickle_transport.py`).
+Inline predict starves `/api/queue`, the health check fails at ~5s, and the stream
+dies with "Stream not found" on publish.
+
 ## Verify on GPU (couldn't be tested here)
 
 - `_frame_to_tensor` / `_tensor_to_frame` orientation + color (rgb24) round-trip.
