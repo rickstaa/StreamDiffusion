@@ -25,6 +25,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from contextlib import suppress
 from types import SimpleNamespace
 
 import numpy as np
@@ -43,6 +44,8 @@ from livepeer_gateway.media_publish import MediaPublish
 logger = logging.getLogger("realtime_img2img.trickle")
 
 router = APIRouter(prefix="/trickle", tags=["trickle"])
+
+STALE_INPUT_SEC = 3.0  # stop the pump if no new input frame for this long
 
 # One active session at a time (mirrors the demo's single-user model + capacity 1).
 _session: "TrickleSession | None" = None
@@ -83,6 +86,7 @@ class TrickleSession:
         self.pump_task: "asyncio.Task | None" = None
         self.output: "MediaOutput | None" = None
         self._logged_in = False
+        self.last_input = 0.0  # wall time of the most recent input frame
 
     async def on_frame(self, decoded) -> None:
         # Fast path only: keep the latest decoded frame (drop-to-latest, like the
@@ -90,6 +94,7 @@ class TrickleSession:
         try:
             if getattr(decoded, "kind", None) == "video":
                 self.latest = _frame_to_tensor(decoded.frame)
+                self.last_input = time.time()
                 if not self._logged_in:
                     self._logged_in = True
                     logger.info("trickle: first input frame decoded, shape=%s", tuple(self.latest.shape))
@@ -109,6 +114,16 @@ class TrickleSession:
                 if tensor is None:
                     await asyncio.sleep(0.003)
                     continue
+                # Stop the pump once input dries up (client gone / hard-killed), so
+                # we don't loop forever re-diffusing a stale frame and holding the GPU.
+                if self.last_input and time.time() - self.last_input > STALE_INPUT_SEC:
+                    logger.info("trickle: input stale for >%ss, stopping pump", STALE_INPUT_SEC)
+                    with suppress(Exception):
+                        await self.publisher.close()
+                    with suppress(Exception):
+                        if self.output:
+                            await self.output.close()
+                    return
                 if self.app.pipeline is None:
                     self.app.pipeline = self.app._create_pipeline()
                 # Offload predict to a worker thread so the event loop stays free to
@@ -144,10 +159,12 @@ class TrickleSession:
         logger.info("trickle: session.close() called")
         if self.pump_task:
             self.pump_task.cancel()
-            with __import__("contextlib").suppress(Exception):
+            # NB: suppress(Exception) does NOT catch CancelledError (it's a
+            # BaseException), so it must be listed explicitly or it propagates.
+            with suppress(asyncio.CancelledError, Exception):
                 await self.pump_task
         for obj in (self.output, self.publisher):
-            with __import__("contextlib").suppress(Exception):
+            with suppress(asyncio.CancelledError, Exception):
                 if obj:
                     await obj.close()
 
@@ -162,7 +179,10 @@ async def trickle_start(request: Request, app_instance=Depends(get_app_instance)
     """
     global _session
     if _session is not None:
-        await _session.close()
+        # A previous session may be in a broken state (client killed, orchestrator
+        # restarted). Never let its cleanup fail the new request.
+        with suppress(asyncio.CancelledError, Exception):
+            await _session.close()
         _session = None
 
     # Ensure the pipeline exists (same lazy-create the WS /stream route does).
