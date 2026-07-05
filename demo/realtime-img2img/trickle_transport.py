@@ -166,9 +166,12 @@ async def trickle_start(request: Request, app_instance=Depends(get_app_instance)
         _session = None
 
     # Ensure the pipeline exists (same lazy-create the WS /stream route does).
+    # Build it OFF the event loop: a cold start loads TensorRT engines (seconds),
+    # and blocking the loop fails the /api/queue health check, which releases the
+    # session mid-request. to_thread keeps the loop responsive during warm-up.
     if app_instance.pipeline is None:
         app_instance.app_state.pipeline_lifecycle = "starting"
-        app_instance.pipeline = app_instance._create_pipeline()
+        app_instance.pipeline = await asyncio.to_thread(app_instance._create_pipeline)
         app_instance.app_state.pipeline_lifecycle = "running"
 
     channels = await create_trickle_channels(  # static: rides the request's session-control header
