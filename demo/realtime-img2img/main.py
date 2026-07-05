@@ -873,6 +873,16 @@ class App:
         self.app.dependency_overrides[shared_get_pipeline_class] = get_pipeline_class
         self.app.dependency_overrides[shared_get_default_settings] = get_default_settings
         self.app.dependency_overrides[shared_get_available_controlnets] = get_available_controlnets
+
+        # Livepeer trickle transport (A/B counterpart to the WS path). Only present
+        # when livepeer_gateway is installed (the trickle image); the WS image skips
+        # it, so this is non-breaking. Same pipeline.predict, different wire.
+        try:
+            from trickle_transport import router as trickle_router
+            self.app.include_router(trickle_router)
+            logger.info("_register_routes: trickle transport enabled (POST /trickle/start)")
+        except Exception as e:
+            logger.info(f"_register_routes: trickle transport not enabled ({e})")
         
         # Set up static files if not in API-only mode
         if not self.args.api_only:
